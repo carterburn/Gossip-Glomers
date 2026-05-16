@@ -1,0 +1,5 @@
+target/
+# maelstrom artifacts that don't need to be in the repo
+maelstrom.tar
+maelstrom/
+maelstrom-repo/
