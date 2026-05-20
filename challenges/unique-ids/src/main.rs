@@ -1,4 +1,4 @@
-use runtime_maelstrom::Node;
+use runtime_maelstrom::{Node, Outgoing};
 use serde::{Deserialize, Serialize};
 
 /// The Body for the generate RPC. A node makes a simple generate request (with no arguments) and
@@ -40,18 +40,18 @@ impl Node for UniqueIdNode {
         Self { node_id, msg_id: 0 }
     }
 
-    fn handle(&mut self, src: String, body: Self::Body) -> Vec<(String, Self::Body)> {
+    fn handle(&mut self, src: String, body: Self::Body) -> Vec<Outgoing<Self::Body>> {
         match body {
             Body::Generate { msg_id } => {
                 self.msg_id += 1;
-                vec![(
-                    src,
-                    Body::GenerateOk {
+                vec![Outgoing {
+                    dest: src,
+                    body: Body::GenerateOk {
                         id: format!("{}-{}", self.node_id, self.msg_id),
                         msg_id: self.msg_id,
                         in_reply_to: msg_id,
                     },
-                )]
+                }]
             }
             Body::GenerateOk { .. } => {
                 eprintln!("Unexpected GenerateOk Message received by UniqueIdNode: {body:?}");
@@ -61,6 +61,7 @@ impl Node for UniqueIdNode {
     }
 }
 
-fn main() -> std::io::Result<()> {
-    runtime_maelstrom::run::<UniqueIdNode>()
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> std::io::Result<()> {
+    runtime_maelstrom::run::<UniqueIdNode>().await
 }
