@@ -32,29 +32,59 @@ enum Body {
     TopologyOk { in_reply_to: usize },
     /// A message to propagate learned values to other nodes. In 3b, this doesn't require an ACK
     /// because there are no faults in the network.
-    Propagate { message: usize },
+    Propagate { msg_id: usize, messages: Vec<usize> },
+    /// A message to ACK a propagate message so that the node that originated a Propagate can mark
+    /// the values as received by this node.
+    PropagateOk { in_reply_to: usize },
+}
+
+struct SentRecord {
+    /// The msg_id of the Propagate message sent.
+    msg_id: usize,
+
+    /// The values sent in that message that are to be ACK'ed upon reply.
+    messages: Vec<usize>,
 }
 
 /// A struct capable of performing gossip to spread values throughout a cluster of nodes.
 struct BroadcastNode {
+    /// This node's ID
     node_id: String,
 
+    /// Peer nodes within the cluster NOT including ourselves (there is never a reason to keep
+    /// ourself in this list).
     nodes: Vec<String>,
 
+    /// Monotonically increasing counter for message IDs
     msg_id: usize,
 
+    /// The set of values we will store to be able to respond to Read RPCs from clients.
     set: HashSet<usize>,
+
+    /// The set of un-ACKed values from peers.
+    unacked: HashMap<String, HashSet<usize>>,
+
+    /// A record of the last Propagate Message sent to each peer.
+    sent: HashMap<String, SentRecord>,
 }
 
 impl Node for BroadcastNode {
     type Body = Body;
 
     fn new(node_id: String, node_ids: Vec<String>) -> Self {
+        let nodes: Vec<_> = node_ids
+            .iter()
+            .filter(|n_id| **n_id != node_id)
+            .cloned()
+            .collect();
+        let unacked = HashMap::from_iter(nodes.iter().map(|n| (n.clone(), HashSet::new())));
         Self {
             node_id,
-            nodes: node_ids,
+            nodes,
             msg_id: 0,
             set: HashSet::new(),
+            unacked,
+            sent: HashMap::new(),
         }
     }
 
@@ -62,30 +92,55 @@ impl Node for BroadcastNode {
         match body {
             Body::Broadcast { msg_id, message } => {
                 // new value to add to our set and send to others
-                // at most we will have N - 1 messages (all nodes excluding self) and 1 for the
-                // reply to the client
-                let mut result = Vec::with_capacity(self.nodes.len());
+                // to guard against client retries, we only send the value to other clients if this
+                // is a new value we haven't seen
                 if self.set.insert(message) {
-                    // unique value, so we'll propagate; no need to propagate values we already
-                    // know about and that we have told others about
-                    for node in self.nodes.iter().filter(|n_id| **n_id != self.node_id) {
-                        result.push(Outgoing {
-                            dest: node.clone(),
-                            body: Body::Propagate { message },
-                        });
+                    // time to propagate to other nodes
+                    // add the value to unacked for each peer
+                    for n in &self.nodes {
+                        if let Some(unacked_set) = self.unacked.get_mut(n) {
+                            unacked_set.insert(message);
+                        }
                     }
+                    // NOTE: we could eagerly send here or just wait at most 100 ms for
+                    // the next tick to do it; chose to wait until tick
                 }
-                result.push(Outgoing {
+                vec![Outgoing {
                     dest: src,
                     body: Body::BroadcastOk {
                         in_reply_to: msg_id,
                     },
-                });
-                result
+                }]
             }
-            Body::Propagate { message } => {
-                // add this value to our set and move on
-                self.set.insert(message);
+            Body::Propagate { msg_id, messages } => {
+                // for every value in messages, add to our set and reply that we received this
+                // message
+                self.set.extend(messages);
+                vec![Outgoing {
+                    dest: src,
+                    body: Body::PropagateOk {
+                        in_reply_to: msg_id,
+                    },
+                }]
+            }
+            Body::PropagateOk { in_reply_to } => {
+                // check if we are tracking the peer to ACK a message
+                if let Some(record) = self.sent.get(&src) {
+                    // if we have a SentRecord, we can clear out unacked for src if we are tracking
+                    // that message
+                    if record.msg_id == in_reply_to {
+                        // clear out src's unacked (we bail if for some reason the src isn't keyed
+                        // in unack)
+                        let Some(peer_unacked) = self.unacked.get_mut(&src) else {
+                            return vec![];
+                        };
+                        for v in &record.messages {
+                            peer_unacked.remove(v);
+                        }
+                        self.sent.remove(&src);
+                    }
+                }
+                // No messages are sent (no re-prop) from this, so we're done
                 vec![]
             }
             Body::Read { msg_id } => {
@@ -114,6 +169,42 @@ impl Node for BroadcastNode {
                 vec![]
             }
         }
+    }
+
+    fn tick_interval() -> std::time::Duration {
+        std::time::Duration::from_millis(100)
+    }
+
+    fn tick(&mut self) -> Vec<Outgoing<Self::Body>> {
+        // on ticks, we will check if any of the peers have unacked values and send those to peers
+        // if they do
+        let mut messages = Vec::with_capacity(self.nodes.len());
+        for (peer, unacked) in &self.unacked {
+            if unacked.is_empty() {
+                continue;
+            }
+            // we need to create a Message to send to this peer and store it in sent
+            self.msg_id += 1;
+            let values: Vec<usize> = unacked.iter().copied().collect();
+            messages.push(Outgoing {
+                dest: peer.clone(),
+                body: Body::Propagate {
+                    msg_id: self.msg_id,
+                    messages: values.clone(),
+                },
+            });
+            self.sent
+                .entry(peer.clone())
+                .and_modify(|record| {
+                    record.msg_id = self.msg_id;
+                    record.messages = values.clone();
+                })
+                .or_insert(SentRecord {
+                    msg_id: self.msg_id,
+                    messages: values,
+                });
+        }
+        messages
     }
 }
 
