@@ -30,6 +30,9 @@ enum Body {
     },
     /// A response to the topology message acknowledging receipt.
     TopologyOk { in_reply_to: usize },
+    /// A message to propagate learned values to other nodes. In 3b, this doesn't require an ACK
+    /// because there are no faults in the network.
+    Propagate { message: usize },
 }
 
 /// A struct capable of performing gossip to spread values throughout a cluster of nodes.
@@ -58,14 +61,32 @@ impl Node for BroadcastNode {
     fn handle(&mut self, src: String, body: Self::Body) -> Vec<Outgoing<Self::Body>> {
         match body {
             Body::Broadcast { msg_id, message } => {
-                // new value to add to our set
-                self.set.insert(message);
-                vec![Outgoing {
+                // new value to add to our set and send to others
+                // at most we will have N - 1 messages (all nodes excluding self) and 1 for the
+                // reply to the client
+                let mut result = Vec::with_capacity(self.nodes.len());
+                if self.set.insert(message) {
+                    // unique value, so we'll propagate; no need to propagate values we already
+                    // know about and that we have told others about
+                    for node in self.nodes.iter().filter(|n_id| **n_id != self.node_id) {
+                        result.push(Outgoing {
+                            dest: node.clone(),
+                            body: Body::Propagate { message },
+                        });
+                    }
+                }
+                result.push(Outgoing {
                     dest: src,
                     body: Body::BroadcastOk {
                         in_reply_to: msg_id,
                     },
-                }]
+                });
+                result
+            }
+            Body::Propagate { message } => {
+                // add this value to our set and move on
+                self.set.insert(message);
+                vec![]
             }
             Body::Read { msg_id } => {
                 // return back our value set
