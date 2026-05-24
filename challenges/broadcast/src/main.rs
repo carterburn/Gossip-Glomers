@@ -51,9 +51,10 @@ struct BroadcastNode {
     /// This node's ID
     node_id: String,
 
-    /// Peer nodes within the cluster NOT including ourselves (there is never a reason to keep
-    /// ourself in this list).
-    nodes: Vec<String>,
+    /// Our grid 'neighbors' that we will send our messages to and receive from. We don't care
+    /// about EVERY node in the initial list, just the ones we are supposed to exchange messages
+    /// between.
+    neighbors: Vec<String>,
 
     /// Monotonically increasing counter for message IDs
     msg_id: usize,
@@ -71,16 +72,33 @@ struct BroadcastNode {
 impl Node for BroadcastNode {
     type Body = Body;
 
-    fn new(node_id: String, node_ids: Vec<String>) -> Self {
-        let nodes: Vec<_> = node_ids
-            .iter()
-            .filter(|n_id| **n_id != node_id)
-            .cloned()
+    fn new(node_id: String, mut node_ids: Vec<String>) -> Self {
+        // compute our grid neighbors
+        node_ids.sort();
+        // SAFETY: we will panic if for some reason we can't find our own ID; this
+        // is reasonable behavior for us to kill the node / test if there is an error in the
+        // Maelstrom protocol
+        let node_index = node_ids.iter().position(|id| *id == node_id).unwrap();
+        let n = node_ids.len();
+        let w = (n as f64).sqrt().ceil() as usize;
+        let row = node_index / w;
+        let col = node_index % w;
+        let row_range = (row * w)..=(row * w + w - 1);
+        let mut row_neighbors: Vec<usize> = row_range
+            .into_iter()
+            .filter(|x| *x != node_index && *x < n)
             .collect();
-        let unacked = HashMap::from_iter(nodes.iter().map(|n| (n.clone(), HashSet::new())));
+        let col_neighbors: Vec<usize> =
+            (col..n).step_by(w).filter(|id| *id != node_index).collect();
+        row_neighbors.extend(col_neighbors);
+        let neighbors: Vec<String> = row_neighbors
+            .iter()
+            .map(|idx| node_ids[*idx].clone())
+            .collect();
+        let unacked = HashMap::from_iter(neighbors.iter().map(|n| (n.clone(), HashSet::new())));
         Self {
             node_id,
-            nodes,
+            neighbors,
             msg_id: 0,
             set: HashSet::new(),
             unacked,
@@ -97,13 +115,11 @@ impl Node for BroadcastNode {
                 if self.set.insert(message) {
                     // time to propagate to other nodes
                     // add the value to unacked for each peer
-                    for n in &self.nodes {
+                    for n in &self.neighbors {
                         if let Some(unacked_set) = self.unacked.get_mut(n) {
                             unacked_set.insert(message);
                         }
                     }
-                    // NOTE: we could eagerly send here or just wait at most 100 ms for
-                    // the next tick to do it; chose to wait until tick
                 }
                 vec![Outgoing {
                     dest: src,
@@ -113,9 +129,17 @@ impl Node for BroadcastNode {
                 }]
             }
             Body::Propagate { msg_id, messages } => {
-                // for every value in messages, add to our set and reply that we received this
-                // message
-                self.set.extend(messages);
+                // for every novel value in messages, we will forward to our neighbors (excluding
+                // the src of this message, who would already have it)
+                for v in messages {
+                    if self.set.insert(v) {
+                        for n in self.neighbors.iter().filter(|node_id| **node_id != src) {
+                            if let Some(unacked_set) = self.unacked.get_mut(n) {
+                                unacked_set.insert(v);
+                            }
+                        }
+                    }
+                }
                 vec![Outgoing {
                     dest: src,
                     body: Body::PropagateOk {
@@ -178,7 +202,7 @@ impl Node for BroadcastNode {
     fn tick(&mut self) -> Vec<Outgoing<Self::Body>> {
         // on ticks, we will check if any of the peers have unacked values and send those to peers
         // if they do
-        let mut messages = Vec::with_capacity(self.nodes.len());
+        let mut messages = Vec::with_capacity(self.neighbors.len());
         for (peer, unacked) in &self.unacked {
             if unacked.is_empty() {
                 continue;
