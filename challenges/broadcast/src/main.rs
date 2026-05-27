@@ -39,11 +39,11 @@ enum Body {
 }
 
 struct SentRecord {
-    /// The msg_id of the Propagate message sent.
-    msg_id: usize,
+    /// The values sent in this message
+    values: Vec<usize>,
 
-    /// The values sent in that message that are to be ACK'ed upon reply.
-    messages: Vec<usize>,
+    /// The tick period this message was sent
+    tick: usize,
 }
 
 /// A struct capable of performing gossip to spread values throughout a cluster of nodes.
@@ -62,11 +62,14 @@ struct BroadcastNode {
     /// The set of values we will store to be able to respond to Read RPCs from clients.
     set: HashSet<usize>,
 
-    /// The set of un-ACKed values from peers.
-    unacked: HashMap<String, HashSet<usize>>,
+    /// Novel values to send to neighbors (new values we have learned)
+    novel: HashMap<String, HashSet<usize>>,
 
-    /// A record of the last Propagate Message sent to each peer.
-    sent: HashMap<String, SentRecord>,
+    /// Messages to neighbors that are in-flight and have not been ACKed
+    inflight: HashMap<String, HashMap<usize, SentRecord>>,
+
+    /// The current tick period
+    tick: usize,
 }
 
 impl Node for BroadcastNode {
@@ -95,14 +98,16 @@ impl Node for BroadcastNode {
             .iter()
             .map(|idx| node_ids[*idx].clone())
             .collect();
-        let unacked = HashMap::from_iter(neighbors.iter().map(|n| (n.clone(), HashSet::new())));
+        let novel = HashMap::from_iter(neighbors.iter().map(|n| (n.clone(), HashSet::new())));
+        let inflight = HashMap::from_iter(neighbors.iter().map(|n| (n.clone(), HashMap::new())));
         Self {
             node_id,
             neighbors,
             msg_id: 0,
             set: HashSet::new(),
-            unacked,
-            sent: HashMap::new(),
+            novel,
+            inflight,
+            tick: 0,
         }
     }
 
@@ -113,11 +118,10 @@ impl Node for BroadcastNode {
                 // to guard against client retries, we only send the value to other clients if this
                 // is a new value we haven't seen
                 if self.set.insert(message) {
-                    // time to propagate to other nodes
-                    // add the value to unacked for each peer
+                    // add the value to novel for all peers
                     for n in &self.neighbors {
-                        if let Some(unacked_set) = self.unacked.get_mut(n) {
-                            unacked_set.insert(message);
+                        if let Some(novel_set) = self.novel.get_mut(n) {
+                            novel_set.insert(message);
                         }
                     }
                 }
@@ -134,8 +138,8 @@ impl Node for BroadcastNode {
                 for v in messages {
                     if self.set.insert(v) {
                         for n in self.neighbors.iter().filter(|node_id| **node_id != src) {
-                            if let Some(unacked_set) = self.unacked.get_mut(n) {
-                                unacked_set.insert(v);
+                            if let Some(novel_set) = self.novel.get_mut(n) {
+                                novel_set.insert(v);
                             }
                         }
                     }
@@ -148,21 +152,10 @@ impl Node for BroadcastNode {
                 }]
             }
             Body::PropagateOk { in_reply_to } => {
-                // check if we are tracking the peer to ACK a message
-                if let Some(record) = self.sent.get(&src) {
-                    // if we have a SentRecord, we can clear out unacked for src if we are tracking
-                    // that message
-                    if record.msg_id == in_reply_to {
-                        // clear out src's unacked (we bail if for some reason the src isn't keyed
-                        // in unack)
-                        let Some(peer_unacked) = self.unacked.get_mut(&src) else {
-                            return vec![];
-                        };
-                        for v in &record.messages {
-                            peer_unacked.remove(v);
-                        }
-                        self.sent.remove(&src);
-                    }
+                // neighbor ACKed a set of values, so we just need to drop them from that
+                // neighbor's inflight batch so we stop sending that set of values
+                if let Some(neighbor_inflight) = self.inflight.get_mut(&src) {
+                    neighbor_inflight.remove(&in_reply_to);
                 }
                 // No messages are sent (no re-prop) from this, so we're done
                 vec![]
@@ -196,20 +189,42 @@ impl Node for BroadcastNode {
     }
 
     fn tick_interval() -> std::time::Duration {
-        std::time::Duration::from_millis(100)
+        //std::time::Duration::from_millis(100)
+        std::time::Duration::from_millis(240)
     }
 
     fn tick(&mut self) -> Vec<Outgoing<Self::Body>> {
-        // on ticks, we will check if any of the peers have unacked values and send those to peers
-        // if they do
+        // this is the core message sending and handling logic of the node
+        // first, we bump the tick period
+        self.tick += 1;
+
+        // then, we will see if there are any messages from any neighbors that are still
+        // outstanding and need to be resent
+        for (neighbor, neighbor_inflight) in self.inflight.iter_mut() {
+            // give at least three full ticks have passed without an ACK
+            // Ex: initial batch sent on tick 1 and takes 100ms at least to reach neighbor.
+            // neighbor will respond immediately, but it wil take at least another 100ms to reach
+            // us due to latency. Batch sent on tick 1 arrives at neighbor on tick 2. Ack arrives
+            // on tick 3. If we don't get an ACK after 3 ticks, we should resend
+            let values_to_resend: Vec<usize> = neighbor_inflight
+                .extract_if(|_msg_id, record| record.tick + 3 < self.tick)
+                .flat_map(|(_msg_id, record)| record.values)
+                .collect();
+            // place those values back in the neighbor's novel bucket
+            self.novel
+                .entry(neighbor.clone())
+                .and_modify(|values| values.extend(values_to_resend));
+        }
+
+        // for each neighbor, we will send out novel values from novel and record them for later
+        // bookkeeping
         let mut messages = Vec::with_capacity(self.neighbors.len());
-        for (peer, unacked) in &self.unacked {
-            if unacked.is_empty() {
+        for (peer, values) in self.novel.iter_mut() {
+            if values.is_empty() {
                 continue;
             }
-            // we need to create a Message to send to this peer and store it in sent
             self.msg_id += 1;
-            let values: Vec<usize> = unacked.iter().copied().collect();
+            let values: Vec<usize> = values.drain().collect();
             messages.push(Outgoing {
                 dest: peer.clone(),
                 body: Body::Propagate {
@@ -217,15 +232,16 @@ impl Node for BroadcastNode {
                     messages: values.clone(),
                 },
             });
-            self.sent
+            self.inflight
                 .entry(peer.clone())
-                .and_modify(|record| {
-                    record.msg_id = self.msg_id;
-                    record.messages = values.clone();
-                })
-                .or_insert(SentRecord {
-                    msg_id: self.msg_id,
-                    messages: values,
+                .and_modify(|neighbor_inflight| {
+                    neighbor_inflight.insert(
+                        self.msg_id,
+                        SentRecord {
+                            values,
+                            tick: self.tick,
+                        },
+                    );
                 });
         }
         messages
