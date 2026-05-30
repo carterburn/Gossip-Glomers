@@ -7,3 +7,4 @@ edition = "2024"
 serde = { workspace = true }
 runtime-maelstrom = { workspace = true }
 tokio = { workspace = true }
+serde_repr = "0.1"
