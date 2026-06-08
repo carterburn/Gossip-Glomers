@@ -1,0 +1,10 @@
+[package]
+name = "kafka"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { workspace = true }
+runtime-maelstrom = { workspace = true }
+tokio = { workspace = true }
+serde_repr = "0.1"
