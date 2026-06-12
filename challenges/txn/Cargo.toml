@@ -1,0 +1,9 @@
+[package]
+name = "txn"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { workspace = true }
+runtime-maelstrom = { workspace = true }
+tokio = { workspace = true }
