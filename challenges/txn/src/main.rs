@@ -10,6 +10,9 @@ enum TxnEntry {
     Entry(String, usize, Option<usize>),
 }
 
+#[derive(Clone, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
+struct Tag(usize, String);
+
 /// The Body for the txn RPC. A node makes a simple txn request and we will process the
 /// transaction.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -23,6 +26,14 @@ enum Body {
     TxnOk {
         in_reply_to: usize,
         txn: Vec<TxnEntry>,
+    },
+    PeerTxn {
+        msg_id: usize,
+        values: Vec<(Tag, usize, usize)>,
+    },
+    PeerTxnOk {
+        in_reply_to: usize,
+        acked: Vec<Tag>,
     },
 }
 
@@ -41,19 +52,29 @@ struct TxnNode {
     /// Increasing msg_id for messages
     msg_id: usize,
 
-    /// The key value store we expose
-    store: HashMap<usize, usize>,
+    /// The key value store we expose with tracked Tags on values for keys
+    store: HashMap<usize, (Tag, usize)>,
+
+    /// Values we have to send to a peer on the next tick (unacked values per peer)
+    outbox: HashMap<String, Vec<(Tag, usize, usize)>>,
+
+    /// Separate sequence number for Txn IDs
+    seq: usize,
 }
 
 impl Node for TxnNode {
     type Body = Body;
 
     fn new(node_id: String, node_ids: Vec<String>) -> Self {
+        let outbox = HashMap::from_iter(node_ids.iter().map(|n| (n.clone(), vec![])));
+
         Self {
             node_id,
             node_ids,
             msg_id: 0,
             store: HashMap::new(),
+            outbox,
+            seq: 0,
         }
     }
 
@@ -70,7 +91,7 @@ impl Node for TxnNode {
                         } else {
                             // not in scratch we read from the store
                             if let Some(v) = self.store.get(key) {
-                                *value = Some(*v);
+                                *value = Some(v.1);
                             }
                             // we don't have to branch an else here because reads already have
                             // value == None if the key doesn't exist and we checked
@@ -80,7 +101,30 @@ impl Node for TxnNode {
                         let _ = scratch.insert(*key, value.unwrap());
                     }
                 }
-                self.store.extend(scratch);
+                // with our new transaction processed, now we add to the local store if we have a
+                // newer Tag than the current value in the store and then send to every peer's
+                // outbox
+                for (k, v) in scratch {
+                    self.seq += 1;
+                    let tag = Tag(self.seq, self.node_id.clone());
+                    self.store
+                        .entry(k)
+                        .and_modify(|(store_tag, value)| {
+                            if *store_tag < tag {
+                                // we have a newer tag, so we update it
+                                *store_tag = tag.clone();
+                                *value = v;
+                            }
+                        })
+                        .or_insert((tag.clone(), v));
+                    // every node still needs to know about this value, so we still send it
+                    for n in &self.node_ids {
+                        self.outbox
+                            .entry(n.clone())
+                            .and_modify(|l| l.push((tag.clone(), k, v)));
+                    }
+                }
+
                 vec![Outgoing {
                     dest: src,
                     body: Body::TxnOk {
@@ -89,8 +133,66 @@ impl Node for TxnNode {
                     },
                 }]
             }
+            Body::PeerTxn { msg_id, values } => {
+                // check if we should update our store with writes from this txn
+                for (tag, key, value) in &values {
+                    self.store
+                        .entry(*key)
+                        .and_modify(|(store_tag, store_value)| {
+                            if *store_tag < *tag {
+                                // apply this value to our store
+                                *store_tag = tag.clone();
+                                *store_value = *value;
+                            }
+                        })
+                        // we are first learning of this key, so we insert it no matter what
+                        .or_insert((tag.clone(), *value));
+                }
+                vec![Outgoing {
+                    dest: src,
+                    body: Body::PeerTxnOk {
+                        in_reply_to: msg_id,
+                        acked: values.into_iter().map(|(tag, _k, _v)| tag).collect(),
+                    },
+                }]
+            }
+            Body::PeerTxnOk {
+                in_reply_to: _,
+                acked,
+            } => {
+                let Some(pending_msgs) = self.outbox.get_mut(&src) else {
+                    unreachable!("Unknown node when querying for pending nodes!");
+                };
+
+                for tag in acked {
+                    let _ = pending_msgs
+                        .extract_if(.., |x| x.0 == tag)
+                        .collect::<Vec<_>>();
+                }
+                vec![]
+            }
             Body::TxnOk { .. } => vec![],
         }
+    }
+
+    fn tick_interval() -> std::time::Duration {
+        std::time::Duration::from_millis(240)
+    }
+
+    fn tick(&mut self) -> Vec<Outgoing<Self::Body>> {
+        self.outbox
+            .iter()
+            .map(|(peer, pending)| {
+                self.msg_id += 1;
+                Outgoing {
+                    dest: peer.clone(),
+                    body: Body::PeerTxn {
+                        msg_id: self.msg_id,
+                        values: pending.clone(),
+                    },
+                }
+            })
+            .collect()
     }
 }
 
