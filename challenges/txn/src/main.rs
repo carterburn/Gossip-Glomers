@@ -66,7 +66,12 @@ impl Node for TxnNode {
     type Body = Body;
 
     fn new(node_id: String, node_ids: Vec<String>) -> Self {
-        let outbox = HashMap::from_iter(node_ids.iter().map(|n| (n.clone(), vec![])));
+        let outbox = HashMap::from_iter(
+            node_ids
+                .iter()
+                .filter(|n| **n != node_id)
+                .map(|n| (n.clone(), vec![])),
+        );
 
         Self {
             node_id,
@@ -182,14 +187,18 @@ impl Node for TxnNode {
     fn tick(&mut self) -> Vec<Outgoing<Self::Body>> {
         self.outbox
             .iter()
-            .map(|(peer, pending)| {
-                self.msg_id += 1;
-                Outgoing {
-                    dest: peer.clone(),
-                    body: Body::PeerTxn {
-                        msg_id: self.msg_id,
-                        values: pending.clone(),
-                    },
+            .filter_map(|(peer, pending)| {
+                if pending.is_empty() {
+                    None
+                } else {
+                    self.msg_id += 1;
+                    Some(Outgoing {
+                        dest: peer.clone(),
+                        body: Body::PeerTxn {
+                            msg_id: self.msg_id,
+                            values: pending.clone(),
+                        },
+                    })
                 }
             })
             .collect()
